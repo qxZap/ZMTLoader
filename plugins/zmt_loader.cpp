@@ -561,6 +561,42 @@ struct Job {
     double gameMs;  // how long the apply took on the game thread
 };
 
+// The game copies a row's Cost into a protected number behind it (value, key - value) once, at startup: Vehicles and
+// Items on 0.7.21. A rebuild zeroes it for every row of the composite and the shop then asks 0 (Colossus, 12-22).
+// The key is read off the rows, so a composite without such a number is left alone.
+struct Prices { int cost = -1; long long key = 0; };
+static bool eachRow(uintptr_t comp, const std::function<bool(uintptr_t)>& f) {
+    TArr m; int32_t freeSlots;   // RowMap (FName, row, hash links) follows RowStruct
+    if (!rd(comp + oRowStruct + 8, &m, sizeof m) || !rd(comp + oRowStruct + 8 + 0x34, &freeSlots, 4)) return false;
+    if (m.num <= 0 || m.num > 100000 || freeSlots) return false;   // a freed slot holds a stale row pointer
+    for (int i = 0; i < m.num; i++) { uintptr_t row = get<uintptr_t>(m.data + 24 * (uintptr_t)i + 8); if (!row || !f(row)) return false; }
+    return true;
+}
+static Prices pricesOf(uintptr_t comp) {
+    Prices p;
+    int cost = off(get<uintptr_t>(comp + oRowStruct), "Cost");
+    if (cost < 0) return p;
+    long long key = 0;
+    bool ok = eachRow(comp, [&](uintptr_t row) {
+        long long v[2];
+        if (!rd(row + cost + 8, v, sizeof v)) return false;
+        if (!key) key = v[0] + v[1];
+        return key && v[0] + v[1] == key && (!v[0] || v[0] == get<int32_t>(row + cost));
+    });
+    if (ok) { p.cost = cost; p.key = key; }
+    return p;
+}
+static void refillPrices(uintptr_t comp, const Prices& p, const std::string& name) {
+    if (p.cost < 0) return;
+    int n = 0;
+    bool ok = eachRow(comp, [&](uintptr_t row) {
+        long long c = get<int32_t>(row + p.cost), v[2] = {c, p.key - c};
+        n++;
+        return wr(row + p.cost + 8, v, sizeof v);
+    });
+    MT_LOG("ZMT Loader: %s prices refilled on %d rows%s", name.c_str(), n, ok ? "" : " -- STOPPED, some prices may show 0");
+}
+
 static void applyOne(const PC& pc, Result& r) {
     r.pc = pc;
     if (pc.added.empty()) { r.pc.after = pc.before; r.done = true; return; }
@@ -585,17 +621,20 @@ static void applyOne(const PC& pc, Result& r) {
     for (size_t i = 0; i < add.size(); i++) ps[old.num + i] = add[i];
     TArr neu = {buf.data, (int32_t)N, buf.max};
     if (!wr(buf.data, ps.data(), 8 * (size_t)N) || !wr(comp + oParents, &neu, sizeof neu)) { r.pc.skipped.push_back({pc.name, "write failed"}); return; }
+    Prices prices = pricesOf(comp);
     bool ok = callOnParents(comp);
     TArr after;
     long rows = ok && rowNames(comp, after) ? after.num : -1;
     if (rows < r.rowsBefore) {   // rebuild lost rows or faulted: put the old parents back
         wr(comp + oParents, &old, sizeof old);
         callOnParents(comp);
+        refillPrices(comp, prices, pc.name);
         r.pc.skipped.push_back({pc.name, "reverted: rows " + std::to_string(r.rowsBefore) + " -> " + std::to_string(rows)});
         r.pc.added.clear(); r.pc.after = pc.before; r.rowsAfter = r.rowsBefore;
         MT_LOG("ZMT Loader: %s reverted (rows %ld -> %ld)", pc.name.c_str(), r.rowsBefore, rows);
         return;
     }
+    refillPrices(comp, prices, pc.name);
     r.rowsAfter = rows; r.applied = true;
     MT_LOG("ZMT Loader: %s +%d tables, rows %ld -> %ld", pc.name.c_str(), (int)r.pc.added.size(), r.rowsBefore, rows);
 }
@@ -771,9 +810,53 @@ static void writeFixPak(const std::map<std::string, Result>& res) {
 }
 
 // ===================================================================== thread
+// At the main menu, before a save loads: a parked mod vehicle is only put back if its row is there by then (Colossus,
+// 12-22: it stayed owned but was gone from where it stood). Whatever is not loaded yet is left to the pass in the world.
+static std::map<std::string, Result> menuPass() {
+    std::map<std::string, Result> res;
+    bool rows = false;
+    for (int waited = 0; waited < 60000 && !rows; waited += 500) {
+        if (api->stopping()) return res;
+        uintptr_t c = findTable("/Game/DataAsset/Vehicles/Vehicles.Vehicles", true);
+        if (c && !onGame([&] { TArr b; rows = rowNames(c, b) && b.num > 0; })) return res;
+        if (!rows) Sleep(500);
+    }
+    if (!rows) { MT_LOG("ZMT Loader: vehicle list not loaded at the main menu, waiting for the world"); return res; }
+    std::string sha = fingerprint();
+    if (sha.empty()) return res;
+    std::vector<std::string> cands;
+    if (!readCachedCandidates(sha, cands)) cands = discover();
+    loadCandidates(cands);
+    ptrOf.clear();
+    std::vector<PT> tables;
+    std::vector<std::string> fw = scan(tables);
+    std::vector<PC> plan;
+    for (auto& pc : planTables(tables, fw)) if (!pc.added.empty()) plan.push_back(pc);
+    if (!plan.empty() && !onGame([&] { for (auto& pc : plan) applyOne(pc, res[pc.name]); })) return {};
+    for (auto it = res.begin(); it != res.end();) it = it->second.applied ? std::next(it) : res.erase(it);
+    MT_LOG("ZMT Loader: main menu: %zu composite(s) extended before any save loads", res.size());
+    return res;
+}
+// The menu pass's additions are "already listed" to the pass in the world: report both as one.
+static void mergeMenu(std::map<std::string, Result>& res, const std::map<std::string, Result>& menu) {
+    for (auto& [n, m] : menu) {
+        auto it = res.find(n);
+        if (it == res.end()) { res[n] = m; continue; }
+        Result& r = it->second;
+        std::vector<std::string> add = m.pc.added;
+        for (auto& t : r.pc.added) if (std::find(add.begin(), add.end(), t) == add.end()) add.push_back(t);
+        r.pc.added = add; r.pc.before = m.pc.before; r.pc.after = m.pc.before;
+        r.pc.after.insert(r.pc.after.end(), add.begin(), add.end());
+        r.rowsBefore = m.rowsBefore;
+        if (r.rowsAfter < 0) r.rowsAfter = m.rowsAfter;
+    }
+}
+
 static DWORD WINAPI run(LPVOID) {
     if (!api->wait_engine(600000) || !resolve()) return 0;
-    while (!api->game_thread_ready()) { if (api->stopping()) return 0; Sleep(2000); }
+    while (!api->game_thread_ready()) { if (api->stopping()) return 0; Sleep(200); }
+    std::map<std::string, Result> menu;
+    if (!dedicated && !dryRun) menu = menuPass();
     if (dedicated) {
         // A server has no PlayerController: a GameState and framework composites that have rows, then 10 s more.
         uintptr_t cGS = api->find_object("Class", "GameStateBase", "/Script/Engine");
@@ -839,7 +922,7 @@ static DWORD WINAPI run(LPVOID) {
     }
     loadCandidates(cands);
     std::map<std::string, Result> results;
-    bool hit = false, tryCache = true;
+    bool hit = false, tryCache = menu.empty();   // the cached plan would add the menu's tables a second time
     for (int attempt = 0; attempt < 12; attempt++) {
         if (api->stopping()) return 0;
         std::vector<PC> plan;
@@ -866,6 +949,7 @@ static DWORD WINAPI run(LPVOID) {
         MT_LOG("ZMT Loader: attempt %d: %d composites not ready, retrying", attempt + 1, job.pending);
         Sleep(10000);
     }
+    mergeMenu(results, menu);
     writePlan(sha, hit, results);
     int n = 0; for (auto& [k, r] : results) n += (int)r.pc.added.size();
     writeCache(sha, cands, results);

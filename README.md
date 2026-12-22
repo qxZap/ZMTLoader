@@ -5,7 +5,8 @@ Automatic modpack collision solver for Motor Town.
 Some mods add items, parts, vehicles or decals in a way the [DataTable Framework](https://github.com/qxZap/DataTableFramework)
 doesn't know about, so they go missing in game. ZMT Loader finds those additions in your loaded mods and adds them to
 the framework when the game starts. It keeps a fingerprint of your mods and only checks again when you add, remove or
-update one. Nothing on disk is changed: remove it and your game is back to how it was. Works on dedicated servers too.
+update one. It doesn't change your mods; the only pak it writes is its own (see The fix pak below). Works on dedicated
+servers too.
 
 ## Install
 
@@ -36,7 +37,11 @@ and in the Plugin Loader's log when logging is on.
 3. **Plan** (pure; mirrored in `tools/zmt_loader_test.py`): for each framework composite, every loaded plain data
    table with the same row struct that no composite lists yet, directly or through a nested one.
 4. **Apply** on the game thread: append them to the composite's `ParentTables` and let the composite rebuild its rows
-   the engine's own way. If the row count drops, the change is reverted.
+   the engine's own way. If the row count drops, the change is reverted. The game keeps a second, protected copy of
+   every vehicle and item price that a rebuild sets to 0, so the prices are filled in again afterwards.
+
+On a client, steps 1-4 run at the main menu, before a save loads, so a parked mod vehicle is still there. A second pass
+in the world picks up anything that was not loaded yet. A dedicated server does one pass once its world is up.
 
 Everything it needs from the engine is found at runtime; if something is missing it logs once and does nothing.
 
